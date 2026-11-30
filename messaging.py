@@ -41,18 +41,30 @@ logger = logging.getLogger(__name__)
 
 def get_ip_address():
     """
-    Returns the IP address of current computer or `localhost` if no network connection present.
+    Returns the IP address of current computer or `127.0.0.1` if no network connection present.
 
     Returns:
-        string: IP address of current computer or `localhost` if no network connection present
-    """    
+        string: IP address of current computer or `127.0.0.1` if no network connection present
+    """
+    for probe_ip in ("8.8.8.8", "192.168.1.1", "10.0.0.1"):
+        try:
+            with closing(socket.socket(socket.AF_INET, socket.SOCK_DGRAM)) as ip_socket:
+                ip_socket.connect((probe_ip, 80))
+                ip = ip_socket.getsockname()[0]
+                if ip and not ip.startswith("127."):
+                    return ip
+        except OSError:
+            continue
+
     try:
-        with closing(socket.socket(socket.AF_INET, socket.SOCK_DGRAM)) as ip_socket:
-            ip_socket.connect(("8.8.8.8", 80))
-            return ip_socket.getsockname()[0]
+        hostname_ip = socket.gethostbyname(socket.gethostname())
+        if hostname_ip and not hostname_ip.startswith("127."):
+            return hostname_ip
     except OSError:
-        logger.warning("No network connection detected, using localhost")
-        return "localhost"
+        pass
+
+    logger.warning("No network connection detected, using 127.0.0.1")
+    return "127.0.0.1"
 
 
 def set_keepalive(sock, after_idle_sec=1, interval_sec=3, max_fails=5):
@@ -684,7 +696,13 @@ class ConnectionManager(object):
         with self._send_lock:
             self._send_queue.append(data)
 
-        if self.selector.get_key(self.socket).events != selectors.EVENT_WRITE:
+        if self.selector is None or self.socket is None:
+            return
+        try:
+            key = self.selector.get_key(self.socket)
+        except (KeyError, ValueError):
+            return
+        if key.events != (selectors.EVENT_READ | selectors.EVENT_WRITE):
             self._set_selector_events_mask('rw')
             NotifierSock().notify()
 
@@ -761,8 +779,10 @@ class ConnectionManager(object):
         with self._request_lock:
             for request_id, request in self._request_queue.items():  # TODO filter
                 if request.resend:
+                    kwargs = dict(request.request_kwargs)
+                    kwargs["resend"] = request.resend
                     self._send(MessageManager.create_request(
-                        request.requested_value, request_id, request.request_kwargs.update(resend=request.resend))
+                        request.requested_value, request_id, request.request_args, kwargs)
                     )
                     request.resend = False
 
@@ -792,7 +812,7 @@ class ConnectionManager(object):
             with open(filepath, 'rb') as f:
                 data = f.read()
         except OSError as error:
-            logger.warning("File can not be opened due error: ".format(error))
+            logger.warning("File can not be opened due error: {}".format(error))
         else:
             logger.info("Sending file {} to {} (as: {})".format(filepath, self.addr, dest_filepath))
             self._send(MessageManager.create_message(data, "binary", "message",
@@ -847,6 +867,7 @@ class NotifierSock(Singleton):
         try:
             self._server_socket.close()
             self._sending_sock.close()
-            self._receiving_sock.close()
-        except (OSError, KeyError) as error:
+            if self._receiving_sock is not None:
+                self._receiving_sock.close()
+        except (OSError, KeyError, AttributeError) as error:
             logger.error("Error during unregistring notifier socket: {}".format(error))

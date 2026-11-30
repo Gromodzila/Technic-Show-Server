@@ -78,7 +78,7 @@ class Server(messaging.Singleton):
         logging.info("Starting server with id: {} on {}:{} ({})!".format(self.id, self.ip, self.config.server_port,
                                                                          socket.gethostname()))
         logging.info("Binding server socket!")
-        self.server_socket.bind((self.ip, self.config.server_port))
+        self.server_socket.bind(("", self.config.server_port))
 
         logging.info("Starting client processor thread!")
         self.client_processor_thread_running.set()
@@ -106,8 +106,18 @@ class Server(messaging.Singleton):
 
         messaging.NotifierSock().notify()
 
-        self.server_socket.close()
-        self.sel.close()
+        for thread in (self.autoconnect_thread, self.broadcast_thread, self.listener_thread):
+            if thread.is_alive() and thread is not threading.current_thread():
+                thread.join(timeout=1.5)
+
+        try:
+            self.server_socket.close()
+        except OSError:
+            pass
+        try:
+            self.sel.close()
+        except OSError:
+            pass
 
         messaging.NotifierSock().close()
 
@@ -154,7 +164,7 @@ class Server(messaging.Singleton):
                     except Exception as error:
                         logging.error("Exception {} occurred for {}! Resetting connection!".format(error, client.addr))
                         traceback.print_exc()
-                        client.close(True)
+                        client.close(inner=False, immediate=True)
                 else:  # Notifier
                     client.process_events(mask)
 
@@ -170,14 +180,15 @@ class Server(messaging.Singleton):
         logging.info("Got connection from: {}".format(str(addr)))
         conn.setblocking(False)
 
-        if not any([client_addr == addr[0] for client_addr in Client.clients.keys()]):
-            client = Client(addr[0])
-            client.buffer_size = self.config.server_buffer_size
-            logging.info("New client")
-        else:
-            client = Client.clients[addr[0]]
-            client.close(True)  # to ensure in unregistering
-            logging.info("Reconnected client")
+        with Client._clients_lock:
+            if addr[0] not in Client.clients:
+                client = Client(addr[0])
+                client.buffer_size = self.config.server_buffer_size
+                logging.info("New client")
+            else:
+                client = Client.clients[addr[0]]
+                client.close(True)  # to ensure in unregistering
+                logging.info("Reconnected client")
         self.sel.register(conn, selectors.EVENT_READ, data=client)
         client.connect(self.sel, conn, addr)
 
@@ -194,7 +205,10 @@ class Server(messaging.Singleton):
 
         try:
             while self.broadcast_thread_running.is_set():
-                self.broadcast_thread_interrupt.wait(timeout=self.config.broadcast_delay)
+                if self.broadcast_thread_interrupt.wait(timeout=self.config.broadcast_delay):
+                    break
+                if not self.broadcast_thread_running.is_set():
+                    break
                 try:
                     broadcast_sock.sendto(msg, (self.config.broadcast_send_ip, self.config.broadcast_port))
                 except OSError as e:
@@ -204,12 +218,14 @@ class Server(messaging.Singleton):
         except Exception as e:
             logging.error(f"Unexpected error {e}!")
             raise
+        finally:
+            broadcast_sock.close()
 
     def _broadcast_listen(self):
         logging.info("Broadcast listener thread started!")
         broadcast_client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         broadcast_client.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-        # broadcast_client.settimeout(1)
+        broadcast_client.settimeout(1.0)
         try:
             broadcast_client.bind(("", self.config.broadcast_port))
         except OSError:
@@ -219,8 +235,10 @@ class Server(messaging.Singleton):
         try:
             while self.listener_thread_running.is_set():
                 try:
-                    data, addr = broadcast_client.recvfrom(1024)  # TODO nonblock
-                except OSError:
+                    data, addr = broadcast_client.recvfrom(1024)
+                except socket.timeout:
+                    continue
+                except OSError as e:
                     logging.error(f"Cannot receive broadcast due error {e}")
                     continue
 
@@ -274,6 +292,7 @@ def requires_any_connected(f):
 # TODO do a factory class for clients\connection managers with common properties
 class Client(messaging.ConnectionManager):
     clients = {}
+    _clients_lock = threading.RLock()
 
     on_connect = None  # Use as callback functions
     on_first_connect = None
@@ -285,13 +304,15 @@ class Client(messaging.ConnectionManager):
         self.technic_dir = None
         self.connected = False
 
-        self.clients[ip] = self
+        with Client._clients_lock:
+            self.clients[ip] = self
 
     @staticmethod
     def get_by_id(copter_id):
-        for client in Client.clients.values():  # TODO filter
-            if client.copter_id == copter_id:
-                return client
+        with Client._clients_lock:
+            for client in Client.clients.values():  # TODO filter
+                if client.copter_id == copter_id:
+                    return client
 
     def connect(self, client_selector, client_socket, client_addr):
         logging.info("Client connected")
@@ -326,12 +347,15 @@ class Client(messaging.ConnectionManager):
     def _got_technic_dir(self, _client, value):
         self.technic_dir = value
 
-    def close(self, inner=False):
+    def close(self, inner=False, immediate=False):
         if not inner:
             self.connected = False
             if self.on_disconnect:
                 self.on_disconnect(self)
-            super().close()
+            if immediate:
+                super()._close()
+            else:
+                super().close()
         else:
             # Внутреннее закрытие перед реконнектом: сокет просто закрываем,
             # состояние GUI не трогаем
@@ -343,10 +367,12 @@ class Client(messaging.ConnectionManager):
         if self.connected:
             self.close()
 
-        try:
-            self.clients.pop(self.addr[0])
-        except KeyError as e:
-            logging.error(e)
+        if self.addr:
+            try:
+                with Client._clients_lock:
+                    self.clients.pop(self.addr[0])
+            except KeyError as e:
+                logging.error(e)
 
         logging.info("Client {} successfully removed!".format(self.copter_id))
 
@@ -358,7 +384,9 @@ class Client(messaging.ConnectionManager):
     @staticmethod
     @requires_any_connected
     def broadcast(message, force_all=False):
-        for client in Client.clients.values():
+        with Client._clients_lock:
+            clients = list(Client.clients.values())
+        for client in clients:
             if client.connected or force_all:
                 client._send(message)
 

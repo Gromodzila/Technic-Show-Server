@@ -145,7 +145,7 @@ def check_time_delta(item):
 @ModelChecks.column_check("start_position", pass_context=True)
 def check_start_pos(item, context):
 
-    if len(item) == 6:
+    if isinstance(item, (list, tuple)) and len(item) == 6:
         if not item[4] in ["takeoff", "fly"]:
             return False
 
@@ -165,7 +165,7 @@ def check_start_pos(item, context):
 
 
 def get_position(position):
-    if not isinstance(position, str) and position[0] != float('nan'):
+    if isinstance(position, (list, tuple)) and len(position) >= 3 and not math.isnan(position[0]):
         return position[:3]
     return [float('nan')] * 3
 
@@ -463,6 +463,8 @@ class CopterDataModel(QtCore.QAbstractTableModel):
             return self.headers[section]
 
     def data(self, index, role=Qt.DisplayRole):
+        if not index.isValid():
+            return None
         row = index.row()
         col = index.column()
         if role == Qt.DisplayRole or role == Qt.EditRole:  # Separate editRole in case of editing non-text

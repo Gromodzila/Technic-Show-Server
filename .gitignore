@@ -1,0 +1,6 @@
+__pycache__/
+*.py[cod]
+.DS_Store
+server_logs/
+config/server.ini
+.venv/

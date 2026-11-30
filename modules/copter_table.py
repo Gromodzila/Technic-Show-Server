@@ -171,7 +171,7 @@ class CopterTableWidget(QTableView):
         show = not self.isColumnHidden(index)
         # columnWidth is 0 when hidden, trying to get previous width from config or default
         width = self.columnWidth(index) or \
-                presets[self.config.table_presets_current].get(column, 0)[1] or \
+                presets[self.config.table_presets_current].get(column, (False, 0))[1] or \
                 presets[HeaderEditWidget.default][column][1]
         return show, width
 

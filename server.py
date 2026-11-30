@@ -22,7 +22,7 @@ import config as cfg
 from lib import b_partial
 
 # Import PyQt5 related functions
-from PyQt5 import QtWidgets, QtMultimedia, QtCore
+from PyQt5 import QtWidgets, QtMultimedia, QtCore, QtGui
 from PyQt5.QtGui import QPixmap, QIcon
 from PyQt5.QtCore import Qt, pyqtSlot, QUrl
 from PyQt5.QtWidgets import QFileDialog, QMessageBox, QApplication, QInputDialog, QLineEdit, QStatusBar, \
@@ -36,6 +36,7 @@ import modules.copter_table_models as table
 from modules.copter_table import CopterTableWidget, HeaderEditDialog
 #  from modules.visual_land_dialog import VisualLandDialog
 from modules.config_editor_models import ConfigDialog
+from modules.drone_view_3d import Drone3DPanel, Detached3DWindow
 
 startup_cwd = os.getcwd()
 
@@ -104,11 +105,23 @@ class ServerQt(Server):
 
 # noinspection PyCallByClass,PyArgumentList
 class MainWindow(QtWidgets.QMainWindow):
+    _client_first_connected_signal = QtCore.pyqtSignal(object)
+    _client_connection_changed_signal = QtCore.pyqtSignal(object)
+    _telemetry_received_signal = QtCore.pyqtSignal(object, dict)
+
     def __init__(self, server):
         super(MainWindow, self).__init__()
 
         self.server = server
         self.model = table.CopterDataModel()
+        self._detached_3d_window = None
+        self._reattaching_3d = False
+        self._in_telemetry_batch = False
+        self._last_poll_sent = {}
+
+        self._client_first_connected_signal.connect(self._on_new_client_connected)
+        self._client_connection_changed_signal.connect(self._on_client_connection_changed)
+        self._telemetry_received_signal.connect(self._on_update_table_data)
 
         self.ui = Ui_MainWindow()
         self.ui.setupUi(self)
@@ -119,7 +132,17 @@ class MainWindow(QtWidgets.QMainWindow):
         self.register_callbacks()
         self.player = QtMultimedia.QMediaPlayer()
 
+        self._telemetry_poll_timer = QtCore.QTimer(self)
+        self._telemetry_poll_timer.timeout.connect(self._poll_telemetry)
+        self.set_telemetry_poll_hz(20)
+
     def init_ui(self):
+        # Relax SetMaximumSize constraints from designer .ui so macOS Cocoa doesn't clip/lock window bounds
+        self.ui.horizontalLayout.setSizeConstraint(QtWidgets.QLayout.SetDefaultConstraint)
+        self.ui.verticalLayout.setSizeConstraint(QtWidgets.QLayout.SetDefaultConstraint)
+        self.ui.gridLayout.setContentsMargins(6, 6, 6, 6)
+
+        self._wrap_controls_scrollarea()
         self.init_table()
 
         # Connecting
@@ -131,10 +154,21 @@ class MainWindow(QtWidgets.QMainWindow):
         self.ui.z_spin.setEnabled(False)
 
         self.ui.land_all_button.clicked.connect(b_partial(Client.broadcast_message, "land"))
+        self.ui.land_all_button.clicked.connect(lambda: self.drone_3d_panel.stop_live_animation())
         self.ui.land_selected_button.clicked.connect(b_partial(self.send_to_selected, "land"))
+        self.ui.land_selected_button.clicked.connect(
+            lambda: self.drone_3d_panel.stop_live_animation([c.copter_id for c in self.model.user_selected()])
+        )
         self.ui.disarm_all_button.clicked.connect(b_partial(Client.broadcast_message, "disarm"))
+        self.ui.disarm_all_button.clicked.connect(lambda: self.drone_3d_panel.stop_live_animation())
         self.ui.disarm_selected_button.clicked.connect(b_partial(self.send_to_selected, "disarm"))
+        self.ui.disarm_selected_button.clicked.connect(
+            lambda: self.drone_3d_panel.stop_live_animation([c.copter_id for c in self.model.user_selected()])
+        )
         self.ui.emergency_land_button.clicked.connect(b_partial(self.send_to_selected, "emergency_land"))
+        self.ui.emergency_land_button.clicked.connect(
+            lambda: self.drone_3d_panel.stop_live_animation([c.copter_id for c in self.model.user_selected()])
+        )
         self.ui.leds_button.clicked.connect(b_partial(self.send_to_selected, "led_test"))
         self.ui.takeoff_button.clicked.connect(self.takeoff_selected)
         self.ui.flip_button.clicked.connect(self.flip_selected)
@@ -183,6 +217,41 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.ui.action_update_client_repo.triggered.connect(b_partial(self.send_to_selected, "update_repo"))
 
+    def _wrap_controls_scrollarea(self):
+        """Wraps right-side control buttons in a QScrollArea so all buttons stay reachable on macOS."""
+        v_item = self.ui.horizontalLayout.takeAt(1)
+        if v_item is None or v_item.layout() is None:
+            return
+        controls_layout = v_item.layout()
+        controls_layout.setSpacing(4)
+        controls_layout.setContentsMargins(4, 2, 4, 2)
+
+        controls_widget = QtWidgets.QWidget()
+        controls_widget.setLayout(controls_layout)
+
+        # Tighten macOS native Aqua margins on buttons & form layouts inside the control sidebar
+        for form_idx in range(controls_layout.count()):
+            sub = controls_layout.itemAt(form_idx).layout()
+            if isinstance(sub, QtWidgets.QFormLayout):
+                sub.setVerticalSpacing(4)
+                sub.setHorizontalSpacing(4)
+                sub.setContentsMargins(0, 0, 0, 0)
+        for btn in controls_widget.findChildren(QtWidgets.QPushButton):
+            btn.setAttribute(Qt.WA_LayoutUsesWidgetRect, True)
+            btn.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
+
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setWidget(controls_widget)
+        scroll.setSizePolicy(QtWidgets.QSizePolicy.Fixed, QtWidgets.QSizePolicy.Ignored)
+        sidebar_w = max(175, min(220, controls_widget.sizeHint().width() + 20))
+        scroll.setFixedWidth(sidebar_w)
+
+        self.ui.controls_scroll = scroll
+        self.ui.horizontalLayout.addWidget(scroll)
+
     def init_table(self):
         # Remove standard table widget
         self.ui.horizontalLayout.removeWidget(self.ui.tableView)
@@ -190,9 +259,146 @@ class MainWindow(QtWidgets.QMainWindow):
         # Init our custom widget
         self.ui.copter_table = CopterTableWidget(self.model, self.server.config)
         self.ui.copter_table.setObjectName("copter_table")
-        # Insert to layout at right
-        self.ui.horizontalLayout.insertWidget(0, self.ui.copter_table, 0)
+        self.ui.copter_table.setSizeAdjustPolicy(QtWidgets.QAbstractScrollArea.AdjustIgnored)
+        self.ui.copter_table.setMinimumSize(240, 120)
+
+        # 3D visualization panel (can be shown in tab, split view, or detached to a 2nd monitor)
+        self.drone_3d_panel = Drone3DPanel(self)
+        self.drone_3d_panel.setMinimumSize(280, 180)
+        self.drone_3d_panel.sendMapRequested.connect(self.send_3d_map_to_selected)
+        self.drone_3d_panel.droneSelectedIn3D.connect(self._on_drone_selected_in_3d)
+        self.drone_3d_panel.detachToggleRequested.connect(self.toggle_detach_3d)
+        self.drone_3d_panel.pollRateChanged.connect(self.set_telemetry_poll_hz)
+
+        self.view_splitter = QtWidgets.QSplitter(Qt.Vertical)
+        self.view_splitter.addWidget(self.ui.copter_table)
+        self.view_splitter.addWidget(self.drone_3d_panel)
+        self.view_splitter.setStretchFactor(0, 2)
+        self.view_splitter.setStretchFactor(1, 3)
+        self.view_splitter.setSizes([250, 530])
+
+        left_container = QtWidgets.QWidget()
+        left_layout = QtWidgets.QVBoxLayout(left_container)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+        left_layout.setSpacing(4)
+
+        tab_header = QtWidgets.QHBoxLayout()
+        tab_header.setSpacing(6)
+        self.view_tab_bar = QtWidgets.QTabBar()
+        self.view_tab_bar.setExpanding(False)
+        self.view_tab_bar.addTab("📋 Таблица дронов")
+        self.view_tab_bar.addTab("⚡ Таблица + 3D")
+        self.view_tab_bar.addTab("🛸 3D Визуализация")
+        self.view_tab_bar.setCurrentIndex(1)
+        self.view_tab_bar.currentChanged.connect(self._on_view_tab_changed)
+
+        self.btn_detach_3d = QtWidgets.QPushButton("🗗 Вынести 3D в окно")
+        self.btn_detach_3d.setToolTip("Открыть 3D визуализацию в отдельном красивом окне для второго монитора")
+        self.btn_detach_3d.clicked.connect(self.toggle_detach_3d)
+
+        tab_header.addWidget(self.view_tab_bar)
+        tab_header.addStretch()
+        tab_header.addWidget(self.btn_detach_3d)
+
+        left_layout.addLayout(tab_header)
+        left_layout.addWidget(self.view_splitter, 1)
+
+        # Insert to layout at left (expanding)
+        self.ui.horizontalLayout.insertWidget(0, left_container, 1)
         self.ui.copter_table.setFocus()
+
+    def _on_view_tab_changed(self, index: int):
+        if index == 0:
+            self._set_view_mode("table")
+        elif index == 2 and self._detached_3d_window is None:
+            self._set_view_mode("3d")
+        else:
+            if self._detached_3d_window is not None:
+                self._set_view_mode("table")
+            else:
+                self._set_view_mode("split")
+
+    def _set_view_mode(self, mode: str):
+        if mode == "table" or self._detached_3d_window is not None:
+            self.ui.copter_table.show()
+            if self._detached_3d_window is None:
+                self.drone_3d_panel.hide()
+        elif mode == "3d":
+            self.ui.copter_table.hide()
+            self.drone_3d_panel.show()
+        else:
+            self.ui.copter_table.show()
+            self.drone_3d_panel.show()
+            self.view_splitter.setSizes([250, 530])
+
+    @pyqtSlot()
+    def toggle_detach_3d(self):
+        if self._detached_3d_window is None:
+            win3d = Detached3DWindow(self.drone_3d_panel, icon=self.windowIcon(), parent=None)
+            win3d.reattachRequested.connect(self._reattach_3d_panel)
+            self._detached_3d_window = win3d
+            win3d.attach_panel()
+            win3d.show()
+            win3d.raise_()
+            win3d.activateWindow()
+            self.view_tab_bar.setTabEnabled(1, False)
+            self.view_tab_bar.setTabEnabled(2, False)
+            self.view_tab_bar.setCurrentIndex(0)
+            self.btn_detach_3d.setText("📌 Вернуть 3D во вкладку")
+            self.ui.copter_table.show()
+        else:
+            self._reattach_3d_panel()
+
+    @pyqtSlot()
+    def _reattach_3d_panel(self):
+        if self._detached_3d_window is None or self._reattaching_3d:
+            return
+        self._reattaching_3d = True
+        try:
+            win3d = self._detached_3d_window
+            self._detached_3d_window = None
+            self.drone_3d_panel.set_detached_state(False)
+            self.view_splitter.addWidget(self.drone_3d_panel)
+            self.view_tab_bar.setTabEnabled(1, True)
+            self.view_tab_bar.setTabEnabled(2, True)
+            self.view_tab_bar.setCurrentIndex(1)
+            self.btn_detach_3d.setText("🗗 Вынести 3D в окно")
+            self._set_view_mode("split")
+            win3d.close()
+        finally:
+            self._reattaching_3d = False
+
+    @pyqtSlot(int)
+    def set_telemetry_poll_hz(self, hz: int):
+        if hz <= 0:
+            self._telemetry_poll_timer.stop()
+        else:
+            interval_ms = max(25, int(round(1000.0 / hz)))
+            self._telemetry_poll_timer.start(interval_ms)
+
+    @pyqtSlot()
+    def _poll_telemetry(self):
+        now_t = time.monotonic()
+        for copter in self.model.data_contents:
+            client = getattr(copter, "client", None)
+            if client is None or not client.connected:
+                continue
+            last_t = self._last_poll_sent.get(client, 0.0)
+            has_inflight = False
+            with client._request_lock:
+                stale_ids = []
+                for req_id, req in client._request_queue.items():
+                    if req.requested_value == "telemetry":
+                        if now_t - last_t > 1.5:
+                            stale_ids.append(req_id)
+                        else:
+                            has_inflight = True
+                for req_id in stale_ids:
+                    client._request_queue.pop(req_id, None)
+            if has_inflight:
+                continue
+            self._last_poll_sent[client] = now_t
+            client.get_response("telemetry", self.update_table_data)
 
     def init_model(self):
         # Connect model signals to UI
@@ -216,16 +422,91 @@ class MainWindow(QtWidgets.QMainWindow):
         # Set most safety-important buttons disabled
         self.model.emit_signals()
 
+        # Keep 3D visualization synchronized with table model changes
+        self.model.dataChanged.connect(self.sync_3d_view)
+        self.model.rowsInserted.connect(self.sync_3d_view)
+        self.model.rowsRemoved.connect(self.sync_3d_view)
+        self.model.modelReset.connect(self.sync_3d_view)
+
+    @pyqtSlot()
+    def sync_3d_view(self, *_):
+        if self._in_telemetry_batch:
+            return
+        if hasattr(self, "drone_3d_panel"):
+            self.drone_3d_panel.sync_from_table_model(self.model, record_packet=False)
+
+    @pyqtSlot(str)
+    def _on_drone_selected_in_3d(self, key: str):
+        for row, copter in enumerate(self.model.data_contents):
+            client = getattr(copter, "client", None)
+            c_key = str(id(client)) if client is not None else f"row_{row}_{copter.copter_id}"
+            if c_key == key:
+                proxy_idx = self.ui.copter_table.proxy_model.mapFromSource(self.model.index(row, 0))
+                if proxy_idx.isValid():
+                    self.ui.copter_table.selectRow(proxy_idx.row())
+                break
+
+    @pyqtSlot(str)
+    def send_3d_map_to_selected(self, map_text: str):
+        selected = list(self.model.user_selected())
+        if not selected:
+            QMessageBox.information(self, "Нет выбранных дронов", "Отметьте дроны галочками в таблице.")
+            return
+        import tempfile
+        tmp_path = os.path.join(tempfile.gettempdir(), "animation_map.txt")
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            f.write(map_text)
+
+        def callback(copter):
+            copter.client.send_message("service_restart", kwargs={"name": "technic"})
+
+        self._send_files(
+            [tmp_path],
+            copters=selected,
+            client_path="../aruco_pose/map/",
+            client_filename="animation_map.txt",
+            callback=callback,
+            technic_dir=True,
+        )
+
+    def _fit_to_available_screen(self, maximize: bool = False):
+        screen = QtGui.QGuiApplication.primaryScreen()
+        if screen is None:
+            return
+        avail = screen.availableGeometry()
+        # Clamp minimum size so Cocoa on macOS never pushes the window off-screen
+        min_w = min(760, max(500, avail.width() - 40))
+        min_h = min(500, max(380, avail.height() - 40))
+        self.setMinimumSize(min_w, min_h)
+        if maximize:
+            if sys.platform == 'darwin':
+                # On macOS, setting availableGeometry directly avoids Cocoa showMaximized() off-screen overflow
+                self.setGeometry(avail)
+            else:
+                self.resize(avail.width(), avail.height())
+        else:
+            w = min(self.width(), avail.width())
+            h = min(self.height(), avail.height())
+            self.resize(w, h)
+            self.move(avail.x() + (avail.width() - w) // 2, avail.y() + (avail.height() - h) // 2)
+
     def show(self):
         self.ui.copter_table.load_columns()
+        self._fit_to_available_screen(maximize=False)
         super().show()
 
     def showMaximized(self):  # TODO move to widget
         self.ui.copter_table.load_columns()
-        super().showMaximized()
+        self._fit_to_available_screen(maximize=True)
+        if sys.platform == 'darwin':
+            super().show()
+        else:
+            super().showMaximized()
 
     def closeEvent(self, event):
         if not any(copter.connected for copter in Client.clients.values()):
+            if self._detached_3d_window is not None:
+                self._reattach_3d_panel()
             event.accept()
             return
 
@@ -236,10 +517,14 @@ class MainWindow(QtWidgets.QMainWindow):
         if reply != QMessageBox.Yes:
             event.ignore()
         else:
+            if self._detached_3d_window is not None:
+                self._reattach_3d_panel()
             event.accept()
             QApplication.quit()
 
     def on_quit(self):
+        if hasattr(self, "_telemetry_poll_timer"):
+            self._telemetry_poll_timer.stop()
         self.ui.copter_table.save_columns()
         self.server.config.write()
         logging.info("Exit actions completed: config saved")
@@ -253,7 +538,12 @@ class MainWindow(QtWidgets.QMainWindow):
         return list(self.iterate_selected(lambda copter: copter.client.send_message(
             command, command_args, command_kwargs)))
 
-    def new_client_connected(self, client: Client):  # TODO merge with client_connection_changed
+    def new_client_connected(self, client: Client):
+        # Can be called from Client processor thread; marshal onto GUI thread in FIFO order
+        self._client_first_connected_signal.emit(client)
+
+    @pyqtSlot(object)
+    def _on_new_client_connected(self, client: Client):
         if self.model.get_row_by_attr('client', client) is not None:
             logging.warning("Client is already in table! {}".format(client))
             return
@@ -262,6 +552,10 @@ class MainWindow(QtWidgets.QMainWindow):
         logging.debug("Added client {}".format(client))
 
     def client_connection_changed(self, client: Client):
+        self._client_connection_changed_signal.emit(client)
+
+    @pyqtSlot(object)
+    def _on_client_connection_changed(self, client: Client):
         logging.debug("Connection {} changed {}".format(client, client.connected))
         row_data = self.model.get_row_by_attr("client", client)
 
@@ -290,25 +584,40 @@ class MainWindow(QtWidgets.QMainWindow):
                                        table.ModelDataRole)
                 self.model.update_data(row_num, col, False, table.ModelStateRole)
 
-        logging.debug("Client status updated")   # ← 8 пробелов, ВНУТРИ метода
+        logging.debug("Client status updated")
 
     @pyqtSlot()
-    def selfcheck_selected(self):                # ← 4 пробела, метод класса
+    def selfcheck_selected(self):
         for copter in self.model.user_selected():
             copter.client.get_response("telemetry", self.update_table_data)
 
-    @pyqtSlot(object, dict)
     def update_table_data(self, client, telems: dict):
-        for key, value in telems.items():
-            try:
-                col = self.model.columns.index(key)
-            except ValueError:
-                logging.debug(f"No column {key} present!")
-            else:
-                row_data = self.model.get_row_by_attr("client", client)
-                row_num = self.model.get_row_index(row_data)
-                if row_num is not None:
+        self._telemetry_received_signal.emit(client, telems)
+
+    @pyqtSlot(object, dict)
+    def _on_update_table_data(self, client, telems: dict):
+        row_data = self.model.get_row_by_attr("client", client)
+        row_num = self.model.get_row_index(row_data)
+        if row_num is None:
+            return
+
+        self._in_telemetry_batch = True
+        try:
+            for key, value in telems.items():
+                if key in ("led", "led_color", "color", "rgb"):
+                    row_data.led_color = value
+                    continue
+                try:
+                    col = self.model.columns.index(key)
+                except ValueError:
+                    logging.debug(f"No column {key} present!")
+                else:
                     self.model.update_data(row_num, col, value, Qt.EditRole)
+        finally:
+            self._in_telemetry_batch = False
+
+        if hasattr(self, "drone_3d_panel"):
+            self.drone_3d_panel.sync_from_table_model(self.model, record_packet=True)
 
     @pyqtSlot()
     def remove_selected(self):
@@ -325,23 +634,30 @@ class MainWindow(QtWidgets.QMainWindow):
         time_lag = 0.1
         dt = self.ui.start_delay_spin.value()
         logging.info('Wait {} seconds to start animation'.format(dt))
-        if self.ui.music_checkbox.isChecked():
+        if getattr(self.ui, "music_checkbox", None) and self.ui.music_checkbox.isChecked():
             music_dt = self.ui.music_delay_spin.value()
             asyncio.ensure_future(self.play_music_at_time(music_dt + time_now + time_lag), loop=loop)
             logging.info('Wait {} seconds to play music'.format(music_dt))
         # This filter constraints takeoff in real world, when copter state was normal and then some checks were failed for a while
         # for copter in filter(lambda copter: copter.states.all_checks, self.model.user_selected()):
-        for copter in self.model.user_selected():
-            server.send_starttime(copter.client, dt + time_now + time_lag)
+        selected = list(self.model.user_selected())
+        start_at = dt + time_now + time_lag
+        for copter in selected:
+            server.send_starttime(copter.client, start_at)
+        self.drone_3d_panel.start_live_animation([c.copter_id for c in selected], start_at)
 
     @pyqtSlot()
     def pause_resume_selected(self):
+        selected_ids = [c.copter_id for c in self.model.user_selected()]
         if self.ui.pause_button.text() == 'Pause':
             self.send_to_selected("pause")
+            self.drone_3d_panel.pause_live_animation(selected_ids)
             self.ui.pause_button.setText('Resume')
         else:
             time_gap = 0.1  # TODO config? automatic delay detection?
-            self.send_to_selected("resume", command_kwargs={"time": server.time_now() + time_gap})
+            resume_at = server.time_now() + time_gap
+            self.send_to_selected("resume", command_kwargs={"time": resume_at})
+            self.drone_3d_panel.resume_live_animation(selected_ids, resume_at)
             self.ui.pause_button.setText('Pause')
 
     @pyqtSlot()
@@ -363,11 +679,11 @@ class MainWindow(QtWidgets.QMainWindow):
 
     @pyqtSlot()
     def calibrate_gyro_selected(self):  # TODO merge commands
+        col = self.model.columns.index("calibration_status")
         for copter_data_row in self.model.user_selected():
             client = copter_data_row.client
             # Update calibration status
             row = self.model.get_row_index(copter_data_row)
-            col = 5
             data = 'CALIBRATING'
             self.model.update_data(row, col, data, table.ModelDataRole)
             # Send request
@@ -375,18 +691,18 @@ class MainWindow(QtWidgets.QMainWindow):
 
     @pyqtSlot()
     def calibrate_level_selected(self):
+        col = self.model.columns.index("calibration_status")
         for copter_data_row in self.model.user_selected():
             client = copter_data_row.client
             # Update calibration status
             row = self.model.get_row_index(copter_data_row)
-            col = 5
             data = 'CALIBRATING'
             self.model.update_data(row, col, data, table.ModelDataRole)
             # Send request
             client.get_response("calibrate_level", self._get_calibration_info)
 
     def _get_calibration_info(self, client, value):
-        col = 5
+        col = self.model.columns.index("calibration_status")
         row_data = self.model.get_row_by_attr("client", client)
         row = self.model.get_row_index(row_data)
         if row is not None:
@@ -417,13 +733,16 @@ class MainWindow(QtWidgets.QMainWindow):
 
             for copter in to_send:
                 if technic_dir:
-                    if copter.client.technic_dir != 'error':
+                    if copter.client.technic_dir and copter.client.technic_dir != 'error':
                         path_to_send = PurePosixPath(copter.client.technic_dir) / client_path
                     else:
                         logging.error("Can't send files to technic ROS package on {}".format(copter.copter_id))
+                        continue
                 else:
                     path_to_send = PurePosixPath(client_path)
                 copter.client.send_file(file, str(path_to_send / filename))
+                if filename == "animation.csv" and file.lower().endswith((".csv", ".txt")):
+                    self.drone_3d_panel.load_animation_for_copter(copter.copter_id, file)
                 if callback is not None:
                     callback(copter)
 
@@ -475,9 +794,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
         logging.info(f'Requesting file {client_path} to  local {save_path} from clients: {copters}')
         for copter in copters:
-            if len(copters) > 1:
-                save_path = cfg.modify_filename(save_path, f"{{}}_{copter.copter_id}")
-            copter.client.get_file(client_path, save_path)
+            target_path = cfg.modify_filename(save_path, f"{{}}_{copter.copter_id}") if len(copters) > 1 else save_path
+            copter.client.get_file(client_path, target_path)
         logging.info('Files requested')
 
     @pyqtSlot()
@@ -620,7 +938,7 @@ class MainWindow(QtWidgets.QMainWindow):
             logging.error("No media file")
             return
         self.player.stop()
-        await asyncio.sleep(t - time.time())
+        await asyncio.sleep(max(0.0, t - time.time()))
         logging.info("Playing music")
         self.player.play()
 
@@ -671,19 +989,26 @@ if __name__ == "__main__":
 
     sys.excepthook = except_hook  # for debugging (exceptions traceback)
 
+    # Enable crisp HiDPI / Retina auto-scaling on macOS & HiDPI monitors
+    QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
+    QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
+    if hasattr(QtGui.QGuiApplication, "setHighDpiScaleFactorRoundingPolicy"):
+        QtGui.QGuiApplication.setHighDpiScaleFactorRoundingPolicy(
+            Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
+        )
+
     app = QApplication(sys.argv)
     splash_pix = QPixmap(os.path.join(current_dir, "icons", "coex_splash.jpg"))
-
-    splash = QSplashScreen(splash_pix)
-    splash.setEnabled(False)
-
-    splash.setWindowFlags(Qt.WindowStaysOnTopHint | Qt.FramelessWindowHint)
-    progressBar = QProgressBar(splash)
-    progressBar.setGeometry(25, splash_pix.height() - 80, splash_pix.width(), 35)
-    splash.showMessage("Loading technic-show server"+"\n\n\n\n\n", int(Qt.AlignBottom | Qt.AlignCenter), Qt.white)
-    app.processEvents()
-    splash.show()
-    # time.sleep(3)
+    splash = None
+    if not splash_pix.isNull():
+        splash = QSplashScreen(splash_pix)
+        splash.setEnabled(False)
+        splash.setWindowFlags(Qt.WindowStaysOnTopHint | Qt.FramelessWindowHint)
+        progressBar = QProgressBar(splash)
+        progressBar.setGeometry(25, max(0, splash_pix.height() - 80), max(100, splash_pix.width() - 50), 35)
+        splash.showMessage("Loading technic-show server"+"\n\n\n\n\n", int(Qt.AlignBottom | Qt.AlignCenter), Qt.white)
+        app.processEvents()
+        splash.show()
 
     app_icon = QIcon()
     app_icon.addFile(os.path.join(current_dir, "icons", "image.svg"), QtCore.QSize(1024, 1024))
@@ -709,7 +1034,8 @@ if __name__ == "__main__":
         server.start()
 
         window.showMaximized()
-        splash.close()
+        if splash is not None:
+            splash.close()
 
         loop.run_forever()
 
