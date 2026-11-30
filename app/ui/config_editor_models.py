@@ -12,14 +12,8 @@ from PyQt5.QtGui import QCursor, QKeySequence
 from PyQt5.QtWidgets import QAbstractItemView, QTreeView, QMenu, QAction, QMessageBox, QInputDialog, QFileDialog, \
     QShortcut
 
-import modules.ui.config_editor as config_editor
-
-# Add parent dir to PATH to import messaging_lib and config_lib
-current_dir = (os.path.dirname(os.path.realpath(__file__)))
-lib_dir = os.path.realpath(os.path.join(current_dir, '../../lib'))
-sys.path.insert(0, lib_dir)
-
-import config
+import app.ui.forms.config_editor as config_editor
+from app.core import config_manager as config
 
 
 states_colors = {
@@ -934,21 +928,3 @@ class ConfigDialog(QtWidgets.QDialog):
         if not self.call_config_dialog(cfg, on_save=save_callback, name=name):
             return False
         return True
-
-
-if __name__ == '__main__':
-    def except_hook(cls, exception, traceback):
-        print(cls, exception, traceback)
-        sys.__excepthook__(cls, exception, traceback)
-
-    sys.excepthook = except_hook
-
-    app = QtWidgets.QApplication(sys.argv)
-
-    ui = ConfigDialog()
-    ui.call_standalone_dialog()
-    # d = {'section': {'opt': 1, "opt222": 'text'}}
-    # ui.setupModel(d, pure_dict=True)
-    # ui.show()
-    # app.exec()
-    # print(ui.model.to_config_dict())

@@ -1,5 +1,4 @@
 import os
-import sys
 import time
 import socket
 import random
@@ -10,31 +9,19 @@ import selectors
 import collections
 import traceback
 
-# Add parent dir to PATH to import messaging_lib and config_lib
-current_dir = os.path.dirname(os.path.realpath(__file__))
-sys.path.insert(0, os.path.realpath(os.path.join(current_dir, os.pardir, os.pardir, 'lib')))
-
-# Import modules from lib dir
-import messaging
-from config import ConfigManager
+from app.core import messaging
+from app.core.config_manager import ConfigManager
+from app.paths import DEFAULT_SERVER_CONFIG, ensure_logs_dir
 
 random.seed()
 
 now = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
 
-log_path = os.path.join(current_dir, os.pardir, "server_logs")
-if not os.path.exists(log_path):
-    try:
-        os.mkdir(log_path)
-    except OSError:
-        print("Creation of the directory {} failed".format(log_path))
-    else:
-        print("Successfully created the directory {}".format(log_path))
-
 logger = logging.getLogger(__name__)
 
+
 class Server(messaging.Singleton):
-    def __init__(self, config_path=os.path.join(current_dir, os.pardir, "config", "server.ini"), server_id=None):
+    def __init__(self, config_path=str(DEFAULT_SERVER_CONFIG), server_id=None):
         self.id = server_id if server_id else str(random.randint(0, 9999)).zfill(4)
         self.time_started = 0
 
@@ -397,6 +384,7 @@ class Client(messaging.ConnectionManager):
 
 
 if __name__ == '__main__':
+    log_path = ensure_logs_dir()
     logging.basicConfig(
         level=logging.DEBUG,
         format="%(asctime)s [%(name)-7.7s] [%(threadName)-19.19s] [%(levelname)-7.7s]  %(message)s",
@@ -408,5 +396,8 @@ if __name__ == '__main__':
     server = Server()
     server.start()
 
-    while True:
-        pass
+    try:
+        while True:
+            time.sleep(1.0)
+    except KeyboardInterrupt:
+        server.stop()

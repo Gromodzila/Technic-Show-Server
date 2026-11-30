@@ -10,7 +10,7 @@ from functools import partialmethod
 from PyQt5 import QtCore, QtGui, QtWidgets
 from PyQt5.QtCore import Qt as Qt, QUrl, QDir
 
-from config import ConfigManager
+from app.core.config_manager import ConfigManager
 
 # Additional custom roles to interact with various table data
 ModelDataRole = 998
@@ -672,54 +672,3 @@ class CopterProxyModel(QtCore.QSortFilterProxyModel):
         rightData = self.sourceModel().data(right)
 
         return self.human_sort_prepare(leftData) < self.human_sort_prepare(rightData)
-
-
-if __name__ == '__main__':
-    import time
-
-
-    def timer():
-        idc = 1001
-        while True:
-            myModel.setData(myModel.index(0, 0), idc)
-            idc += 1
-            time.sleep(1)
-
-
-    app = QtWidgets.QApplication.instance()
-    if app is None:
-        app = QtWidgets.QApplication(sys.argv)
-    tableView = QtWidgets.QTableView()
-    myModel = CopterDataModel()
-    proxyModel = CopterProxyModel()
-
-    proxyModel.setDynamicSortFilter(True)
-    proxyModel.setSourceModel(myModel)
-
-    tableView.setModel(proxyModel)
-
-    tableView.verticalHeader().hide()
-    tableView.setSortingEnabled(True)
-
-    tableView.show()
-
-    msgs = []
-    msg = "[{}]: Failure: {}".format("FCU connection", "Angular velocities estimation is not available")
-    msgs.append(msg)
-    msg = "[{}]: Failure: {}".format("FCU connection1", "Angular velocities estimation is not available")
-    msgs.append(msg)
-    msg = "[{}]: Failure: {}".format("FCU connection2", "Angular velocities estimation is not available")
-    msgs.append(msg)
-
-    # myModel._add_client(StatedCopterData(copter_id=1000, checked=0, selfcheck=msgs, time_utc=1))
-    # myModel._add_client(StatedCopterData(checked=2, selfcheck="OK", time_utc=2))
-    # myModel._add_client(StatedCopterData(checked=2, selfcheck="not ok", time_utc="no"))
-    myModel.add_client(copter_id=1000, client=None, git_version='11318ca', selfcheck=msgs)
-    # myModel.setData(myModel.index(0, 1), "test")
-
-    # t = threading.Thread(target=timer, daemon=True)
-    # t.start()
-    print(QtCore.QT_VERSION_STR)
-    print(get_git_version())
-    myModel.update_data(0, 3, [1, 2], role=Qt.EditRole)
-    app.exec_()

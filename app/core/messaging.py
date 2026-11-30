@@ -513,7 +513,7 @@ class ConnectionManager(object):
         logger.info("CLOSED connection to {}".format(self.addr))
 
     def process_events(self, mask):
-        """Processes read\write events with given mask.
+        """Processes read/write events with given mask.
 
         Args:
             mask (bytes): mask of the selector events.

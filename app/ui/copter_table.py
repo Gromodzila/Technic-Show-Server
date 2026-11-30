@@ -8,8 +8,8 @@ from PyQt5.QtGui import QCursor
 from PyQt5.QtWidgets import QTableView, QMessageBox, QMenu, QAction, QWidgetAction, QListWidget, \
     QAbstractItemView, QListWidgetItem, QVBoxLayout, QHBoxLayout, QPushButton, QInputDialog, QLineEdit, QApplication
 
-from modules.config_editor_models import ConfigDialog
-import modules.copter_table_models as table
+from app.ui.config_editor_models import ConfigDialog
+import app.ui.copter_table_models as table
 
 
 def save_preset(config, current, header_dict):
@@ -524,34 +524,3 @@ class HeaderEditDialog(QtWidgets.QDialog):
             event.ignore()
         else:
             event.accept()
-
-
-if __name__ == '__main__':
-    import sys
-
-
-    def except_hook(cls, exception, traceback):
-        sys.__excepthook__(cls, exception, traceback)
-
-
-    sys.excepthook = except_hook  # for debugging (exceptions traceback)
-
-    app = QtWidgets.QApplication(sys.argv)
-    import copter_table_models
-
-    model = copter_table_models.CopterDataModel()
-    # for i in range(10):
-    #     model.add_client(copter_table_models.StatedCopterData())
-
-    import config
-
-    c = config.ConfigManager()
-    c.load_config_and_spec("config\server.ini")
-    # print(c.config)
-    # print(c._name_dict)
-    w1 = CopterTableWidget(model, c)
-    w = HeaderEditWidget(w1, c)
-    print(w1.item_dict)
-    # print(*w1.current_columns, sep='\n')
-    # w.show()
-    app.exec()
